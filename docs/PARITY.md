@@ -89,8 +89,8 @@
 | BOOT 按住对讲 / 开机长按 3s 清凭据 | ✅ | 本固件用长按 3s 防下载模式误清 |
 | 低电提醒（<20% 放电，一次） | ✅ | 提示音 + 通知；不自动关机 |
 | 网络错误提示音 | ✅ | 会话异常事件 |
-| 自动关机 / 深睡 | ⛔ | S3 的 BOOT/VOL 键非 RTC-capable，无法按键唤醒 |
-| 空闲低功耗（功放关/LED 灭） | ✅ | 本固件自研；WiFi 主路径为 `None`，`ps-adaptive` 才切换；C++ gezipai 板无 PowerSaveTimer |
+| 自动关机 / 深睡 | ⛔ | 深睡期间 CPU 停摆，WakeNet 无法运行，与「随时喊你好小智」定位冲突（按键为 RTC-capable，不是障碍） |
+| 空闲低功耗（功放关/LED 灭） | ✅ | 本固件自研；WiFi 空闲 `Minimum` / 会话 `None`（`ps-adaptive` 为全程 `None` 的 A/B 开关）；C++ gezipai 板无 PowerSaveTimer |
 
 ## 其他
 

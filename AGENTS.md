@@ -142,7 +142,8 @@ xiaozhi-core/        git submodule, 纯逻辑层: audio (音量映射/时钟/cod
   feature 现在表示"保持全程 `None`"的 A/B 开关。唤醒链路（麦克风 → WakeNet）
   不依赖射频睡眠，建连瞬间切回 `None`；切换瞬间的 1~3 包丢失由 350ms 预缓冲
   与欠载淡入吸收。低功耗待机另关背光、主循环放宽到 40ms。deep-sleep 唤醒
-  **v1.0 不做**：BOOT/VOL± 是 GPIO1/18/2，S3 上非 RTC-capable，无法做按键唤醒。
+  **v1.0 不做**：深睡期间 CPU 停摆，跑不了 WakeNet 关键词推理，等于放弃随时唤醒的产品定位
+  （GPIO1/18/2 本身是 RTC-capable，不是障碍；另见过往 light sleep 实验导致无法唤醒/串口失效）。
 - embassy-net `StackResources` 容量按**每张表**计（`TcpSocket::new` 超容 panic → 重启循环）：
   STA 栈 `StackResources<6>`（wifi/mod.rs，DHCP+OTA+会话 TCP+UDP 音频）；SoftAP 配网表
   `StackResources<8>`（provision.rs）；wifi-test `StackResources<3>`。
@@ -246,6 +247,6 @@ xiaozhi-core/        git submodule, 纯逻辑层: audio (音量映射/时钟/cod
 - 默认关闭的**自测 feature**：`debug-diag`（高频日志）、`ota-selftest-crash`（确认前 panic）、
   `session-selftest`（开机 5s 自动唤醒）、`watchdog-selftest`（阻塞主循环验证复位）、
   `tts-selftest`（长句 TTS）、`idle-selftest`（空闲窗口缩到 5s）、
-  `ps-adaptive`（WiFi 省电自适应 A/B，默认 None）。
+  `ps-adaptive`（WiFi 省电 A/B：开启即「全程 None」，关掉才走空闲 Minimum / 会话 None）。
 - 门禁可用 `scripts/check.sh`（含 core fmt/clippy/nextest/分层）；栈预算用
   `scripts/check_stack.sh`；feature 组合用 `scripts/check_features.sh`。
