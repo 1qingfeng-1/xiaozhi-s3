@@ -520,6 +520,18 @@ async fn download_and_flash_inner(
     let mut version = heapless::String::<32>::new();
     let _ = version.push_str(info.version);
     info!("OTA: 镜像 {}, 开始烧写...", version.as_str());
+    // 结构校验: 段头/段长/总长必须与逐字节收到的数据吻合。仅校验
+    // Content-Length 不够 —— 服务器上的镜像本身被截断时长度也一致, 设备会
+    // 照常写满分区并切槽, 只能靠引导器启动失败再回滚 (2026-12-17 真机发现)。
+    let Some(mut img_check) = xiaozhi_core::image_check::ImageValidator::new(&img_head[..24])
+    else {
+        warn!("OTA: 镜像头结构非法 (段数/magic), 拒绝烧写");
+        return None;
+    };
+    if img_check.feed(&img_head[24..128]) == xiaozhi_core::image_check::ImageCheck::Bad {
+        warn!("OTA: 镜像段头非法 (magic/段数/段长), 拒绝烧写");
+        return None;
+    }
 
     // 5. 流式 4KB 扇区写入 (硬上界 = APP_PARTITION_SIZE)
     let sector_buf = crate::mem::psram_bytes(4096);
@@ -533,6 +545,10 @@ async fn download_and_flash_inner(
     };
     debug_assert!(128 + leftover.len() <= sector_buf.len());
     sector_buf[128..128 + leftover.len()].copy_from_slice(leftover);
+    if img_check.feed(leftover) == xiaozhi_core::image_check::ImageCheck::Bad {
+        warn!("OTA: 镜像结构非法 (首批正文), 拒绝烧写");
+        return None;
+    }
     let mut fill = 128 + leftover.len();
     let mut written = 0u32;
     // 扇区计数已包含前 128B 镜像头, 不能从 128 起算 (会多算 128B)
@@ -555,6 +571,15 @@ async fn download_and_flash_inner(
                 },
                 Ok(r) => r,
             };
+            if img_check.feed(&sector_buf[fill..fill + r])
+                == xiaozhi_core::image_check::ImageCheck::Bad
+            {
+                warn!(
+                    "OTA: 镜像结构非法 (已收 {}B), 拒绝切槽",
+                    total + fill as u32
+                );
+                return None;
+            }
             fill += r;
         }
         while fill >= 4096 {
@@ -597,6 +622,18 @@ async fn download_and_flash_inner(
     }
     socket.abort();
 
+    // 结构完整性: 段边界与总长必须收敛到声明值 (镜像本身被截断/损坏时拒绝)
+    if !matches!(
+        img_check.finish(total as u64),
+        xiaozhi_core::image_check::ImageCheck::Complete { .. }
+    ) {
+        warn!(
+            "OTA: 镜像结构不完整 (已收 {}B, 声明 {}B), 拒绝切槽",
+            total,
+            img_check.declared_len()
+        );
+        return None;
+    }
     // 完整性: 实收必须等于 Content-Length (截断/超长均拒绝, 防半截镜像被 VALID)
     if total != expected {
         warn!(
