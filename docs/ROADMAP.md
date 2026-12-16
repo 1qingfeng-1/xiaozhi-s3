@@ -314,7 +314,7 @@ M1 音频通路 ── M2 WiFi/配网 ── M4.1 WS 协议 ── M4.2 opus 全
 | 项 | 状态 | 说明 |
 | --- | --- | --- |
 | 二进制协议 v2/v3 编解码 | ✅ | core `protocol`：v2 16B 头（含时间戳）/ v3 4B 头 + `AecClock`，host 单测 |
-| WS 协议版本可配 | ✅ | NVS 0xB000（默认 1）；v2/v3 需服务端支持 |
+| WS 协议版本可配 | ✅ | 由 OTA 下发的 `websocket` 配置决定（NVS 0x9000 的 `version`）；NVS 0xB000 为遗留读取路径（默认 v1）；v2/v3 需服务端支持 |
 | MQTT + UDP 传输 | ✅ | 真机验证：MQTT 控制 + UDP 音频（AES-128-CTR）、服务端 AEC 时间戳、TTS 下行播放 |
 | MCP 工具扩展 | ✅ | `self.get_system_info` / `self.reboot`，工具列表 4 个 |
 | 播放时间戳对齐 | ✅ | `PlayoutTimestamps`：按实际播出字节推进，一帧播完才进 AEC 时钟 |

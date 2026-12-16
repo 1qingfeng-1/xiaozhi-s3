@@ -64,9 +64,9 @@ MQTT 承载控制消息，音频走 UDP + AES-128-CTR，包头携带服务器时
 
 | 偏移 | 用途 | 说明 |
 | --- | --- | --- |
-| 0x9000 | 存储自检 | 启动时写读一次 |
+| 0x9000 | WebSocket 配置 | 存储自检 + OTA 下发 url/token/version（`version` 决定 WS 协议版本） |
 | 0xA000 | MQTT 网关配置 | magic `MQCF` + 6 个长度前缀字符串 |
-| 0xB000 | WS 协议版本 | 首字节 1/2/3（默认 1） |
+| 0xB000 | WS 协议版本（遗留读取路径） | 首字节 1/2/3（默认 1）；现行版本由 OTA 下发的 `websocket` 配置决定 |
 | 0xC000 | OTA 失败计数 | 同版本失败 3 次退避 |
 | 0xD000 | 音量 | 首字节 0–100 |
 | 0xE000 | WiFi 凭据 | ssid/password/server |
