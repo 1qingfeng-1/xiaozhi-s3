@@ -448,27 +448,16 @@ void *heap_caps_calloc(size_t n, size_t size, unsigned int caps) {
 /* free 重命名为 esp_sr_*。这样只有 esp-sr 的堆分配优先落 PSRAM,       */
 /* WiFi/opus/newlib 的全局 malloc 行为不受影响。                       */
 /*                                                                     */
-/* 返回块沿用 esp-alloc 的 4 字节头, 因此 C 侧 free() 可直接回收;      */
-/* PSRAM 不可用/分配失败时回退内部堆。                                 */
+/* 返回块沿用 esp-alloc 的 4 字节头, 因此 C 侧 free() 可直接回收。       */
+/* 分配策略 (PSRAM 优先 / 小对象回退内部堆 / 大对象拒绝回退) 统一在      */
+/* Rust 垫片 shim_psram_malloc 内实现, 这里不再做内部堆回退。            */
 /* ------------------------------------------------------------------ */
 
 extern void *shim_psram_malloc(size_t size);
 
-/* 内部堆回退阈值: 超过此值的请求 PSRAM 失败时直接返回 NULL。
- *
- * 内部堆只有 128KB, 启用 WakeNet/AFE 后稳态空闲仅约 8.5KB; esp-sr 的模型
- * 权重与解压缓冲动辄数十 KB~数百 KB, 静默回退内部堆会把 WiFi/opus 推到 OOM。
- * 小对象 (元数据、少量描述符) 仍允许回退, 避免因 PSRAM 碎片化直接失败。
- * 回退与失败计数由 Rust 侧 shim 统计 (src/audio/wake_net.rs)。 */
-#define ESP_SR_FALLBACK_MAX_BYTES (8u * 1024u)
-
 void *esp_sr_malloc(size_t size) {
-    void *p = shim_psram_malloc(size);
-    if (p != NULL) return p;
-    if (size <= ESP_SR_FALLBACK_MAX_BYTES) {
-        return malloc(size);
-    }
-    return NULL;
+    /* 回退阈值与计数统一在 Rust 垫片 shim_psram_malloc 实现 */
+    return shim_psram_malloc(size);
 }
 
 void *esp_sr_calloc(size_t n, size_t size) {

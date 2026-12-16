@@ -5,6 +5,7 @@
 //! 所有分配块均常驻至重启 (泄漏语义), 调用点应只在启动/一次性路径。
 
 use core::alloc::Layout;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 /// 内部堆剩余字节 (诊断: 量化大块常驻分配的占用)
 pub fn internal_free() -> usize {
@@ -14,6 +15,59 @@ pub fn internal_free() -> usize {
 /// 外部堆 (PSRAM) 剩余字节
 pub fn external_free() -> usize {
     esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::External.into())
+}
+
+// ---------------------------------------------------------------------------
+// esp-sr PSRAM 分配垫片诊断计数
+//
+// 启用 wakenet/afe 后内部堆稳态空闲仅 ~8KB, 大块 PSRAM 失败时绝不能
+// 静默回退内部堆。垫片 (wake_net.rs) 对小对象允许回退、大对象直接失败;
+// 这里只放跨模块可读的原子计数, 1Hz 诊断行 (debug-diag) 直接打印。
+// ---------------------------------------------------------------------------
+
+/// 小对象 PSRAM 失败后回退内部堆成功的次数
+static ESP_SR_FALLBACK_COUNT: AtomicU32 = AtomicU32::new(0);
+/// 小对象回退内部堆的最大请求字节数
+static ESP_SR_FALLBACK_MAX_BYTES: AtomicU32 = AtomicU32::new(0);
+/// PSRAM 失败且最终返回 NULL 的次数 (大对象拒绝回退/回退内部堆也失败)
+static ESP_SR_FAIL_COUNT: AtomicU32 = AtomicU32::new(0);
+/// 失败分配的最大请求字节数
+static ESP_SR_FAIL_MAX_BYTES: AtomicU32 = AtomicU32::new(0);
+
+fn size_u32(size: usize) -> u32 {
+    u32::try_from(size).unwrap_or(u32::MAX)
+}
+
+/// 记录一次 esp-sr 内部堆回退成功 (垫片调用)
+pub fn record_esp_sr_fallback(size: usize) {
+    ESP_SR_FALLBACK_COUNT.fetch_add(1, Ordering::Relaxed);
+    ESP_SR_FALLBACK_MAX_BYTES.fetch_max(size_u32(size), Ordering::Relaxed);
+}
+
+/// 记录一次 esp-sr PSRAM 分配失败/拒绝回退 (垫片调用)
+pub fn record_esp_sr_fail(size: usize) {
+    ESP_SR_FAIL_COUNT.fetch_add(1, Ordering::Relaxed);
+    ESP_SR_FAIL_MAX_BYTES.fetch_max(size_u32(size), Ordering::Relaxed);
+}
+
+/// esp-sr 回退内部堆次数 (诊断)
+pub fn esp_sr_fallback_count() -> u32 {
+    ESP_SR_FALLBACK_COUNT.load(Ordering::Relaxed)
+}
+
+/// esp-sr 回退内部堆的最大请求字节数 (诊断)
+pub fn esp_sr_fallback_max_bytes() -> u32 {
+    ESP_SR_FALLBACK_MAX_BYTES.load(Ordering::Relaxed)
+}
+
+/// esp-sr 分配失败次数 (诊断)
+pub fn esp_sr_fail_count() -> u32 {
+    ESP_SR_FAIL_COUNT.load(Ordering::Relaxed)
+}
+
+/// esp-sr 分配失败的最大请求字节数 (诊断)
+pub fn esp_sr_fail_max_bytes() -> u32 {
+    ESP_SR_FAIL_MAX_BYTES.load(Ordering::Relaxed)
 }
 
 /// PSRAM 是否可用 (存在 size > 0 的 External 区域)

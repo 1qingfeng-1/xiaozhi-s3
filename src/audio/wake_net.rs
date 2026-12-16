@@ -18,6 +18,8 @@
 //! flash rodata, 经 `srmodel_load` 原地解析 (官方 RAM 加载路径);
 //! 解压后的权重由 esp-sr 以 `heap_caps_malloc(.., MALLOC_CAP_SPIRAM)` 申请,
 //! 本模块提供 [`shim_psram_malloc`] 把它路由到 PSRAM (内部堆只有 128KB)。
+//! 超过 [`PSRAM_FALLBACK_MAX_BYTES`] 的分配在 PSRAM 失败时不再回退内部堆,
+//! 避免 8KB 级别的稳态余量被静默吃光。
 
 #![allow(dead_code)]
 
@@ -301,30 +303,65 @@ impl Drop for WakeNetSource {
 /// ESP-IDF `MALLOC_CAP_SPIRAM` (1 << 10): esp-sr 用它把模型权重放 PSRAM
 const MALLOC_CAP_SPIRAM: u32 = 1 << 10;
 
+/// PSRAM 失败时允许回退内部堆的最大请求字节数。
+///
+/// 启用 `wakenet,afe` 后内部堆稳态空闲仅 ~8KB, 超过该阈值的分配一旦静默
+/// 回退就可能把 WiFi/opus 推向 OOM; 小对象 (esp-sr 的状态/句柄) 仍允许
+/// 回退内部堆。阈值以下的失败会在 [`crate::mem`] 计数, 1Hz 诊断行打印。
+const PSRAM_FALLBACK_MAX_BYTES: usize = 8 * 1024;
+
+/// 给 esp-alloc 兼容块写 4 字节总大小头并返回数据区指针
+///
+/// 调用方须保证 `p` 至少 `total` 字节可写且 4 字节对齐。
+unsafe fn block_with_header(p: *mut u8, total: usize) -> *mut u8 {
+    // SAFETY: 由调用方保证块可写; 头部布局与 esp-alloc::malloc 一致
+    unsafe {
+        *(p as *mut usize) = total;
+        p.add(4)
+    }
+}
+
 /// 从外部 RAM (PSRAM) 分配, 布局与 esp-alloc 的 C `malloc` 一致:
 /// 指针前 4 字节保存总大小, 因此 C 侧 `free()` 可直接释放本函数返回的块。
+///
+/// PSRAM 失败时: 请求 ≤ [`PSRAM_FALLBACK_MAX_BYTES`] 回退内部堆 (同 4 字节头,
+/// `free()` 跨区域安全); 超过阈值直接返回 NULL, 不挤占内部堆。
 ///
 /// # Safety
 /// 返回指针由 C 侧 `free()` 释放; 不检查栈上逃逸。
 #[unsafe(no_mangle)]
 pub extern "C" fn shim_psram_malloc(size: usize) -> *mut u8 {
     let Some(total) = size.checked_add(4) else {
+        crate::mem::record_esp_sr_fail(size);
         return ptr::null_mut();
     };
     let Ok(layout) = Layout::from_size_align(total, 4) else {
+        crate::mem::record_esp_sr_fail(size);
         return ptr::null_mut();
     };
     // SAFETY: 非零布局, 分配块由 C 侧 free 释放
     let p =
         unsafe { esp_alloc::HEAP.alloc_caps(esp_alloc::MemoryCapability::External.into(), layout) };
+    if !p.is_null() {
+        // SAFETY: p 至少 total 字节可写, 与 esp-alloc::malloc 头部语义一致
+        return unsafe { block_with_header(p, total) };
+    }
+    if size > PSRAM_FALLBACK_MAX_BYTES {
+        // 大块分配失败: 不回退内部堆, 让调用方感知失败 (模型创建失败回退 VAD)
+        crate::mem::record_esp_sr_fail(size);
+        return ptr::null_mut();
+    }
+    // 小对象允许回退内部堆: 同样写 4 字节头, esp-alloc 的 free() 可按区域回收
+    // SAFETY: 非零布局; 分配块常驻至 free
+    let p =
+        unsafe { esp_alloc::HEAP.alloc_caps(esp_alloc::MemoryCapability::Internal.into(), layout) };
     if p.is_null() {
-        return p;
+        crate::mem::record_esp_sr_fail(size);
+        return ptr::null_mut();
     }
-    // SAFETY: p 至少 total 字节可写, 与 esp-alloc::malloc 头部语义一致
-    unsafe {
-        *(p as *mut usize) = total;
-        p.add(4)
-    }
+    crate::mem::record_esp_sr_fallback(size);
+    // SAFETY: p 至少 total 字节可写, 头部布局与 esp-alloc::malloc 一致
+    unsafe { block_with_header(p, total) }
 }
 
 /// C 垫片入口: 按 caps 选择 PSRAM / 内部堆
