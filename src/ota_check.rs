@@ -115,12 +115,18 @@ pub async fn boot_ota_task(
         Some(report) if report.update_available => {
             let pct = crate::app::BATTERY_PCT.load(core::sync::atomic::Ordering::Relaxed);
             let charging = crate::app::CHARGING.load(core::sync::atomic::Ordering::Relaxed);
+            // 无已确认槽 (刚 USB 烧录 / OTA 后首启) 时忽略失败计数, 否则历史
+            // 失败≥3 会让新装设备永远升不上去。
+            let confirmed_slot = has_confirmed_slot(flash);
             if pct < 20 && !charging {
                 // 低电升级中途掉电会留下不完整镜像, 需串口恢复
                 warn!("OTA: 电量 {}% 且未充电, 跳过升级", pct);
-            } else if should_skip(flash, report.latest_version.as_str()) {
+            } else if confirmed_slot && should_skip(flash, report.latest_version.as_str()) {
                 // should_skip 内已告警
             } else {
+                if !confirmed_slot {
+                    info!("OTA: 自举恢复 (无已确认槽), 忽略失败计数");
+                }
                 info!(
                     "OTA: 发现新版本 {}, 下载并烧写...",
                     report.latest_version.as_str()
@@ -166,9 +172,11 @@ async fn check_inner(
     server: Ipv4Address,
     mac: &str,
 ) -> Option<UpdateReport> {
-    // 大缓冲走堆泄漏: 勿用 mk_static (挤 .bss → 压缩主栈) 勿用栈 (挤 opus)
-    let rx: &'static mut [u8] = alloc::vec![0u8; 1024].leak();
-    let tx: &'static mut [u8] = alloc::vec![0u8; 512].leak();
+    // 大缓冲走 PSRAM (crate::mem::psram_bytes): 内部堆只有 128KB 且启用
+    // WakeNet/AFE 后稳态仅剩约 8.5KB, 这些缓冲若落内部堆会把水位推到 91%
+    // 并让后续 opus 编码器创建失败。勿用 mk_static (.bss 压缩主栈), 勿用栈。
+    let rx = crate::mem::psram_bytes(1024);
+    let tx = crate::mem::psram_bytes(512);
     let mut socket = TcpSocket::new(stack, rx, tx);
     if socket.connect((server, 8003)).await.is_err() {
         warn!("OTA: TCP 连接失败");
@@ -401,25 +409,47 @@ async fn download_and_flash_inner(
             },
         }
     };
-    let rx: &'static mut [u8] = alloc::vec![0u8; 4096].leak();
-    let tx: &'static mut [u8] = alloc::vec![0u8; 1024].leak();
+    let rx = crate::mem::psram_bytes(4096);
+    let tx = crate::mem::psram_bytes(1024);
     let mut socket = TcpSocket::new(stack, rx, tx);
-    socket.connect((host, port)).await.ok()?;
+    if let Err(e) = socket.connect((host, port)).await {
+        warn!(
+            "OTA: 下载连接失败 {}:{} ({:?})",
+            defmt::Debug2Format(&host),
+            port,
+            defmt::Debug2Format(&e)
+        );
+        return None;
+    }
     let req = alloc::format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
         path,
         host
     );
     info!("OTA GET {}", req.as_str());
-    write_all(&mut socket, req.as_bytes()).await.ok()?;
+    if let Err(e) = write_all(&mut socket, req.as_bytes()).await {
+        warn!("OTA: 请求发送失败: {:?}", defmt::Debug2Format(&e));
+        return None;
+    }
 
     // 3. 读 HTTP 头 + 校验状态码
-    let head_buf: &'static mut [u8] = alloc::vec![0u8; 1024].leak();
+    let head_buf = crate::mem::psram_bytes(1024);
     let mut head_len = 0usize;
     let body_off;
     loop {
         let n = match socket.read(&mut head_buf[head_len..]).await {
-            Ok(0) | Err(_) => return None,
+            Ok(0) => {
+                warn!("OTA: 读响应头时连接被关闭 (已读 {}B)", head_len);
+                return None;
+            },
+            Err(e) => {
+                warn!(
+                    "OTA: 读响应头失败 ({:?}, 已读 {}B)",
+                    defmt::Debug2Format(&e),
+                    head_len
+                );
+                return None;
+            },
             Ok(n) => n,
         };
         head_len += n;
@@ -435,13 +465,19 @@ async fn download_and_flash_inner(
         }
     }
     let head_str = core::str::from_utf8(&head_buf[..head_len]).unwrap_or("");
-    let status = http::parse_status(head_str)?;
+    let Some(status) = http::parse_status(head_str) else {
+        warn!("OTA: 响应状态行无法解析: {:?}", head_str.get(..48));
+        return None;
+    };
     if status != 200 {
         warn!("OTA: 下载响应非 200 ({})", status);
         return None;
     }
     // Content-Length 必填: 完整性依赖它 (缺失无法证明镜像完整)
-    let expected = http::parse_content_length(head_str)?;
+    let Some(expected) = http::parse_content_length(head_str) else {
+        warn!("OTA: 响应缺少 Content-Length: {:?}", head_str.get(..64));
+        return None;
+    };
     if expected == 0 || expected > APP_PARTITION_SIZE {
         warn!(
             "OTA: Content-Length 非法 ({} > 分区 {} 或为 0)",
@@ -458,7 +494,18 @@ async fn download_and_flash_inner(
     let mut n = cp;
     while n < 128 {
         let r = match socket.read(&mut img_head[n..]).await {
-            Ok(0) | Err(_) => return None,
+            Ok(0) => {
+                warn!("OTA: 读镜像头时连接关闭 (已读 {}B)", n);
+                return None;
+            },
+            Err(e) => {
+                warn!(
+                    "OTA: 读镜像头失败 ({:?}, 已读 {}B)",
+                    defmt::Debug2Format(&e),
+                    n
+                );
+                return None;
+            },
             Ok(r) => r,
         };
         n += r;
@@ -472,7 +519,7 @@ async fn download_and_flash_inner(
     info!("OTA: 镜像 {}, 开始烧写...", version.as_str());
 
     // 5. 流式 4KB 扇区写入 (硬上界 = APP_PARTITION_SIZE)
-    let sector_buf: &'static mut [u8] = alloc::vec![0u8; 4096].leak();
+    let sector_buf = crate::mem::psram_bytes(4096);
     sector_buf[..128].copy_from_slice(&img_head);
     // 头与正文可能在同一次 TCP 读里到达: 镜像头之后的字节必须原样
     // 转入扇区缓冲, 否则会被丢弃, 最终 total != Content-Length → 升级失败。
@@ -494,7 +541,15 @@ async fn download_and_flash_inner(
     loop {
         if fill < 4096 {
             let r = match socket.read(&mut sector_buf[fill..]).await {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                Err(e) => {
+                    warn!(
+                        "OTA: 正文读取中断 ({:?}, 已收 {}B)",
+                        defmt::Debug2Format(&e),
+                        total + fill as u32
+                    );
+                    return None;
+                },
                 Ok(r) => r,
             };
             fill += r;
@@ -593,6 +648,26 @@ async fn download_and_flash_inner(
         target_name
     );
     Some(version)
+}
+
+/// 是否存在已确认 (VALID) 的可启动槽。
+///
+/// 全新 USB 烧录后 otadata 常为擦除态或仅有一条 NEW/PENDING/ABORTED,
+/// 此时失败计数不应阻止升级 (否则历史失败≥3 会让设备永久卡住)。
+pub fn has_confirmed_slot(flash: &mut FlashStorage<'_>) -> bool {
+    let mut e0 = [0u8; 32];
+    let mut e1 = [0u8; 32];
+    if flash.read(OTADATA_BASE, &mut e0).is_err()
+        || flash
+            .read(OTADATA_BASE + ota::otadata_entry_offset(1), &mut e1)
+            .is_err()
+    {
+        return false;
+    }
+    [e0, e1]
+        .iter()
+        .map(|b| ota::OtaDataEntry::from_bytes(b))
+        .any(|e| e.is_valid())
 }
 
 /// 是否应跳过该版本的 OTA 尝试 (同版本连续失败 ≥ [`OTA_FAIL_LIMIT`] 次)
