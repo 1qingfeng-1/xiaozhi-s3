@@ -448,15 +448,15 @@ void *heap_caps_calloc(size_t n, size_t size, unsigned int caps) {
 /* free 重命名为 esp_sr_*。这样只有 esp-sr 的堆分配优先落 PSRAM,       */
 /* WiFi/opus/newlib 的全局 malloc 行为不受影响。                       */
 /*                                                                     */
-/* 返回块沿用 esp-alloc 的 4 字节头, 因此 C 侧 free() 可直接回收;      */
-/* PSRAM 不可用/分配失败时回退内部堆。                                 */
+/* 返回块沿用 esp-alloc 的 4 字节头, 因此 C 侧 free() 可直接回收。       */
+/* 分配策略 (PSRAM 优先 / 小对象回退内部堆 / 大对象拒绝回退) 统一在      */
+/* Rust 垫片 shim_psram_malloc 内实现, 这里不再做内部堆回退。            */
 /* ------------------------------------------------------------------ */
 
 extern void *shim_psram_malloc(size_t size);
 
 void *esp_sr_malloc(size_t size) {
-    void *p = shim_psram_malloc(size);
-    return p != NULL ? p : malloc(size);
+    return shim_psram_malloc(size);
 }
 
 void *esp_sr_calloc(size_t n, size_t size) {

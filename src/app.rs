@@ -1424,12 +1424,17 @@ pub async fn run(
                                     .unwrap_or(0xFF)
                             };
                             crate::diag!(
-                                "待机电平: mean={} rms={} peak={} (阈值 {}) 内部堆空闲={} ES7210 01={:02X} 08={:02X} 02={:02X}",
+                                "待机电平: mean={} rms={} peak={} (阈值 {}) 内部堆空闲={} PSRAM 空闲={} esp-sr回退={}(max {}B) esp-sr失败={}(max {}B) ES7210 01={:02X} 08={:02X} 02={:02X}",
                                 mean,
                                 rms,
                                 idle_peak_rms,
                                 wake_threshold,
                                 crate::mem::internal_free(),
+                                crate::mem::external_free(),
+                                crate::mem::esp_sr_fallback_count(),
+                                crate::mem::esp_sr_fallback_max_bytes(),
+                                crate::mem::esp_sr_fail_count(),
+                                crate::mem::esp_sr_fail_max_bytes(),
                                 rd(0x01),
                                 rd(0x08),
                                 rd(0x02)
