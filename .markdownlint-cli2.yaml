@@ -6,3 +6,5 @@ globs:
   - "!vendor/**"
   - "!CHANGELOG.md"
   - "!docs/archive/**"
+  # Claude Code 的 worktree 是本地临时工作副本, 不参与仓库 lint
+  - "!.claude/**"

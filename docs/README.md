@@ -13,6 +13,7 @@
 | [`HIL.md`](HIL.md) | 真机在环测试（HIL）方案与用例清单 |
 | [`ROADMAP.md`](ROADMAP.md) | 阶段计划与真机验证清单 |
 | [`RELEASE_v1.0.md`](RELEASE_v1.0.md) | v1.0 发布说明（功能摘要、已知限制、验收状态、升级步骤） |
+| [`NIGHT_2026-12-16.md`](NIGHT_2026-12-16.md) | 2026-12-16 夜间无人值守真机验证与修复记录 |
 | [`PORTING.md`](PORTING.md) | 同芯片换板四步法；C3/C6/P4 差异 |
 | [`MQTT_UDP.md`](MQTT_UDP.md) | MQTT 网关、UDP 加密、真机记录 |
 | [`PARITY.md`](PARITY.md) | 与 C++ 参考实现的功能对照 |
