@@ -17,6 +17,9 @@ cargo clippy --all-features -- -D warnings
 echo "== 固件 check =="
 cargo check --all
 
+echo "== vendor 垫片守卫 =="
+./scripts/check_vendor_shims.sh
+
 echo "== core 分层检查 =="
 ./scripts/check_layering.sh
 

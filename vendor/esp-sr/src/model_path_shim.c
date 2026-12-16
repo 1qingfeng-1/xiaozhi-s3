@@ -454,9 +454,21 @@ void *heap_caps_calloc(size_t n, size_t size, unsigned int caps) {
 
 extern void *shim_psram_malloc(size_t size);
 
+/* 内部堆回退阈值: 超过此值的请求 PSRAM 失败时直接返回 NULL。
+ *
+ * 内部堆只有 128KB, 启用 WakeNet/AFE 后稳态空闲仅约 8.5KB; esp-sr 的模型
+ * 权重与解压缓冲动辄数十 KB~数百 KB, 静默回退内部堆会把 WiFi/opus 推到 OOM。
+ * 小对象 (元数据、少量描述符) 仍允许回退, 避免因 PSRAM 碎片化直接失败。
+ * 回退与失败计数由 Rust 侧 shim 统计 (src/audio/wake_net.rs)。 */
+#define ESP_SR_FALLBACK_MAX_BYTES (8u * 1024u)
+
 void *esp_sr_malloc(size_t size) {
     void *p = shim_psram_malloc(size);
-    return p != NULL ? p : malloc(size);
+    if (p != NULL) return p;
+    if (size <= ESP_SR_FALLBACK_MAX_BYTES) {
+        return malloc(size);
+    }
+    return NULL;
 }
 
 void *esp_sr_calloc(size_t n, size_t size) {
