@@ -320,6 +320,21 @@ pub async fn session_task(args: SessionArgs) {
                             .as_millis();
                         info!("会话连接完成: {}ms", elapsed);
                         channels.event.send(SessionEvent::Ready).await;
+                        // 文本自测: 无需人说话即可驱动一次完整下行 (WS 传输)。
+                        // 服务端 mock LLM 对含「长/测试/讲」的文本返回长回复。
+                        #[cfg(feature = "tts-selftest")]
+                        {
+                            embassy_time::Timer::after(embassy_time::Duration::from_millis(3000))
+                                .await;
+                            let req = "{\"type\":\"listen\",\"state\":\"detect\",\
+                                \"text\":\"请讲一段长文本测试播放稳定性。\"}";
+                            let mut ws = session::WsClient {
+                                socket: &mut socket,
+                            };
+                            if ws.send_text(req.as_bytes()).await.is_ok() {
+                                info!("长句自测: 已请求长 TTS (WS)");
+                            }
+                        }
                     },
                     Ok(Err(e)) => {
                         warn!("会话连接失败: {}", e);
