@@ -62,7 +62,6 @@ const NET_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// OTA 失败记录扇区 (NVS 分区内空闲扇区, 与凭据 0xE000 / 音量 0xD000 分离)
 const OTA_FAIL_SECTOR: u32 = 0xC000;
-const OTA_FAIL_MAGIC: u32 = 0x4154_4F58; // 'XOTA' 小端
 /// 同版本连续失败达此次数后跳过 (跨重启生效)
 const OTA_FAIL_LIMIT: u8 = 3;
 
@@ -247,9 +246,13 @@ async fn check_inner(
         return None;
     };
     let current = env!("CARGO_PKG_VERSION");
+    // firmware 段缺失/不完整 (缺 version 或 url) 时 core 返回空版本+空 url,
+    // 仅丢弃固件段; server_time / mqtt / websocket 仍按已解析值生效。
+    let firmware_usable = !manifest.version.is_empty() && !manifest.url.is_empty();
     // force=1: 即使版本不高于当前也升级 (服务端强制)
-    let update_available = manifest.force
-        || ota::compare_versions(manifest.version, current) == core::cmp::Ordering::Greater;
+    let update_available = firmware_usable
+        && (manifest.force
+            || ota::compare_versions(manifest.version, current) == core::cmp::Ordering::Greater);
     // 反转义 + 定长: PHP 类服务端会把 `/` 输出为 `\/`, 原样使用会解析失败
     let latest = unescape_field::<32>(manifest.version)?;
     let url = unescape_field::<160>(manifest.url)?;
@@ -693,39 +696,14 @@ pub fn record_failure(flash: &mut FlashStorage<'_>, version: &str) {
 }
 
 fn load_fail_record(flash: &mut FlashStorage<'_>) -> Option<(heapless::String<32>, u8)> {
-    let mut buf = [0u8; 40];
+    let mut buf = [0u8; ota::FAILURE_RECORD_SIZE];
     flash.read(OTA_FAIL_SECTOR, &mut buf).ok()?;
-    let magic = u32::from_le_bytes(buf[0..4].try_into().ok()?);
-    if magic != OTA_FAIL_MAGIC {
-        return None;
-    }
-    let count = buf[36];
-    if count == 0 || count == 0xFF {
-        return None;
-    }
-    // 记录尾部是擦除态 0xFF (save_fail_record 只写 40B), 必须先截断再做
-    // UTF-8 校验; 否则整段 from_utf8 必失败, 跨重启退避永远读不回来。
-    let end = buf[4..36]
-        .iter()
-        .position(|&b| b == 0 || b == 0xFF)
-        .unwrap_or(32);
-    let ver = core::str::from_utf8(&buf[4..4 + end]).ok()?;
-    let mut s = heapless::String::<32>::new();
-    s.push_str(ver).ok()?;
-    Some((s, count))
+    ota::decode_failure_record(&buf)
 }
 
 fn save_fail_record(flash: &mut FlashStorage<'_>, version: &str, count: u8) {
     // 只写 40B 记录, 不要 4KB 静态 (主任务栈吃紧)
-    let mut buf = [0xFFu8; 40];
-    buf[0..4].copy_from_slice(&OTA_FAIL_MAGIC.to_le_bytes());
-    let mut n = version.len().min(31);
-    while n > 0 && !version.is_char_boundary(n) {
-        n -= 1;
-    }
-    buf[4..36].fill(0);
-    buf[4..4 + n].copy_from_slice(&version.as_bytes()[..n]);
-    buf[36] = count;
+    let buf = ota::encode_failure_record(version, count);
     // Storage::write 对非扇区对齐会整扇区 RMW, 40B 足够
     if let Err(e) = flash.write(OTA_FAIL_SECTOR, &buf) {
         error!("OTA: 失败计数写入失败: {:?}", e);

@@ -105,7 +105,8 @@ I2S 全双工：TX 为主机并经 `signal_loopback` 把 BCLK/WS 共享给 RX；
 无 factory 分区，双 app 乒乓：`ota_0 @0x20000` / `ota_1 @0x410000`（各 0x3F0000），
 `otadata @0x10000` 两条各占一扇区（4KB 间距），CRC 为 reflected CRC-32。
 NVS 分区内约定：WiFi 凭据 `0xE000`、音量 `0xD000`、OTA 失败计数 `0xC000`、
-MQTT 网关配置 `0xA000`（OTA 下发）、WS 协议版本 `0xB000`。
+MQTT 网关配置 `0xA000`（OTA 下发）、WS 配置 `0x9000`（OTA 下发，含协议版本）；
+`0xB000` 为 WS 协议版本遗留读取路径（无写入方，擦除态返回默认 v1）。
 OTA 在独立 `boot_ota_task` 中执行（不内联 main，否则 main future 膨胀压垮主栈），
 **flash 擦写绝不能放进音频主循环或 `session_task`**（I2S RX DMA 会溢出）。
 
