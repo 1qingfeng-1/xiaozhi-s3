@@ -1293,6 +1293,7 @@ pub async fn run(
             audio.set_volume(vol);
             prompt.play_idle();
             prompt_until_ms = now_ms + prompt.duration_ms() + 400;
+            crate::diag!("[heap] 提示音起: 内部={}", crate::mem::internal_free());
             info!(
                 "空闲 {}s: 播放提示音 (音量 {}%)",
                 idle_policy.idle_for_ms(now_ms) / 1000,
@@ -1719,6 +1720,7 @@ pub async fn run(
                     prompt_vol_restore_at = now_ms + 300;
                     // 功放断电: 消掉空闲期的功放底噪/RF 串扰, 同时省电
                     audio.set_pa(false);
+                    crate::diag!("[heap] 提示音完: 内部={}", crate::mem::internal_free());
                     info!("提示音播放完成, 进入低功耗待机 (功放关闭)");
                 },
                 // 低电/错误/alert/成功音: 播完恢复音量; 若仍在待机则回到低功耗
