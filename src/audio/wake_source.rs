@@ -44,7 +44,10 @@ impl WakeDetector {
     /// 调整送 WakeNet 的软件增益 (AFE 生效时必须为 100: AFE 输出已归一化)
     pub fn set_gain_percent(&mut self, gain_percent: i32) {
         match self {
-            Self::Vad(_) => {},
+            // 能量 VAD 的增益由主循环 condition_for_uplink 处理
+            Self::Vad(_) => {
+                let _ = gain_percent;
+            },
             #[cfg(feature = "wakenet")]
             Self::Net(net) => net.set_gain_percent(gain_percent),
         }
