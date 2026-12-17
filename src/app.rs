@@ -31,6 +31,7 @@ use xiaozhi_core::audio::wake::{
 };
 use xiaozhi_core::dialog::{Action, DialogEvent, DialogSm, DialogState, ListenMode, LoopPhase};
 use xiaozhi_core::idle::IdlePromptPolicy;
+use xiaozhi_core::intent::{VoiceIntent, classify_intent};
 use xiaozhi_core::server_msg::{self, ServerMessage};
 
 use crate::audio::opus::{MAX_PACKET_BYTES, OpusDecoder, OpusEncoder};
@@ -99,6 +100,8 @@ const LISTEN_NO_VOICE_MS: u64 = if cfg!(feature = "tts-selftest") {
 const PREROLL_SAMPLES: usize = 32_000;
 /// 关键词门控超时: 建连 + 服务器 ASR 返回 stt 的最长等待
 const KEYWORD_GATE_TIMEOUT_MS: u64 = 8_000;
+/// 语音休眠后的唤醒屏蔽时长: 覆盖确认音尾音 + 环境噪声, 防止刚休眠就被误唤醒
+const SLEEP_WAKE_SUPPRESS_MS: u64 = 2_000;
 
 /// 乒乓窗口 = 单个 DMA 描述符 (4092B ≈ 64ms): available() 按完整描述符计数
 const BLOCK_BYTES: usize = 4092;
@@ -624,6 +627,20 @@ fn encode_uplink(
     sent
 }
 
+/// 打断/结束播报: 屏蔽后续下行并清空本地播报队列
+///
+/// 先立 `DROP_DOWNLINK` 标志再清通道, 防止会话任务在清理后又塞入旧包。
+fn abort_playback(
+    channels: &Channels,
+    playback: &mut Playback,
+    aec_clock: &mut xiaozhi_core::protocol::AecClock,
+) {
+    DROP_DOWNLINK.store(true, core::sync::atomic::Ordering::Relaxed);
+    while channels.downlink.try_receive().is_ok() {}
+    playback.reset();
+    aec_clock.clear();
+}
+
 /// 主事件循环 (音频侧)
 ///
 /// 返回 [`RunOutcome::CaptureFault`] 时调用方需重建采集句柄后重新进入
@@ -748,6 +765,8 @@ pub async fn run(
         }
     );
     let mut barge_in_active = false;
+    // 语音休眠后的唤醒屏蔽截止时刻 (ms); 期间 Idle 不喂 WakeNet/能量 VAD
+    let mut suppress_wake_until_ms: u64 = 0;
     let mut tx_rate_bytes: u64 = 0;
     let mut tx_rate_ms: u64 = 0;
     let mut acc_len = 0usize;
@@ -891,11 +910,16 @@ pub async fn run(
             match msg {
                 UiMessage::UserText(t) => {
                     crate::diag!("UI 用户: {}", t.as_str());
+                    // 意图识别先于关键词门控的非关键词收尾：VAD 唤醒确认那一句
+                    // 用户可能直接说「退下」，不能被 keyword_gate 当成非关键词静默挂断。
+                    let intent = classify_intent(t.as_str());
                     if keyword_gate {
                         keyword_gate = false;
+                        keyword_gate_deadline = 0;
                         // VAD 唤醒: 服务器 ASR 只要给出非空文本就说明确实有人
                         // 在说话 (不再要求词面含「小智」; 真机 ASR 常把唤醒词
-                        // 识别成别的字)。空文本视为没听到, 按超时路径挂断。
+                        // 识别成「你要的字」, 词面匹配会让每次唤醒都被静默挂断)。
+                        // 空文本视为没听到, 按超时路径挂断。
                         if !t.as_str().trim().is_empty() {
                             DROP_DOWNLINK.store(false, core::sync::atomic::Ordering::Relaxed);
                             // 确认有人在说话才给功放上电, 避免误唤醒的 pop 声
@@ -909,6 +933,62 @@ pub async fn run(
                             let _ = channels.command.try_send(SessionCommand::CloseSession);
                             dispatch(&mut sm, &mut pending, DialogEvent::SessionClosed);
                         }
+                    }
+                    match intent {
+                        VoiceIntent::Sleep => {
+                            info!("语音意图: 休眠 — 停止播报/结束会话/进入低功耗待机");
+                            // 1) 停播报: 通知服务器 abort, 并清空本地播放队列与下行
+                            if channels
+                                .command
+                                .try_send(SessionCommand::SendTtsAbort)
+                                .is_err()
+                            {
+                                warn!("命令通道满, 休眠时放弃 tts abort");
+                            }
+                            abort_playback(channels, playback, &mut aec_clock);
+                            barge_in_active = false;
+                            // 清掉待办: 避免同轮又建连/发 listen start, 反而在 goodbye 之后
+                            pending.clear();
+                            pending_connect = false;
+                            connect_deadline = 0;
+                            preroll_flush = false;
+                            preroll_off = 0;
+                            preroll_deadline = 0;
+                            keyword_gate = false;
+                            keyword_gate_deadline = 0;
+                            // 2) 发 goodbye 并关闭会话 (复用现有 CloseSession)
+                            if channels
+                                .command
+                                .try_send(SessionCommand::CloseSession)
+                                .is_err()
+                            {
+                                warn!("命令通道满, 休眠时放弃 goodbye 通知");
+                            }
+                            dispatch(&mut sm, &mut pending, DialogEvent::SessionClosed);
+                            // 3) 强制进入低功耗待机
+                            low_power = true;
+                            idle_policy.mark_prompted();
+                            // 至少 2s 屏蔽唤醒: 确认音尾音/环境噪声不能立刻触发唤醒
+                            suppress_wake_until_ms = now_ms + SLEEP_WAKE_SUPPRESS_MS;
+                            wake.policy_mut().note_playback_end(now_ms);
+                            display.set_backlight(false);
+                            // 4) 确认音: 用现成 Clip::Success; 播完由 step 8 关闭功放
+                            prompt.stop();
+                            if !audio.pa_enabled() {
+                                audio.set_pa(true);
+                            }
+                            prompt.play(Clip::Success);
+                            prompt_until_ms = now_ms + prompt.duration_ms() + 400;
+                            mic_mute_until_ms = mic_mute_until_ms.max(prompt_until_ms);
+                        },
+                        VoiceIntent::Pause if sm.state() == DialogState::Speaking => {
+                            info!("语音意图: 暂停 — 打断播报并回到聆听");
+                            abort_playback(channels, playback, &mut aec_clock);
+                            barge_in_active = true;
+                            dispatch(&mut sm, &mut pending, DialogEvent::BargeIn);
+                        },
+                        // Pause 非播报中 / None: 照常当普通用户文本处理
+                        _ => {},
                     }
                     last_user_text = t;
                 },
@@ -1089,11 +1169,7 @@ pub async fn run(
             }
             if held && sm.state() == DialogState::Speaking {
                 // 播报中按键: 立即丢弃未播完的 TTS, 转入 auto 聆听。
-                // 先立标志再清通道, 防止会话任务在清理后又塞入旧包。
-                DROP_DOWNLINK.store(true, core::sync::atomic::Ordering::Relaxed);
-                while channels.downlink.try_receive().is_ok() {}
-                playback.reset();
-                aec_clock.clear();
+                abort_playback(channels, playback, &mut aec_clock);
                 barge_in_active = true;
                 dispatch(&mut sm, &mut pending, DialogEvent::BargeIn);
             } else if !held && barge_in_active {
@@ -1401,6 +1477,8 @@ pub async fn run(
                 // 若在软件增益后跑, 阈值等效原始值被放大, 环境噪声即误触发
                 DialogState::Idle => {
                     preroll.push(pcm);
+                    // 语音休眠后的冷却窗口: 期间不喂检测器 (确认音尾音/环境噪声)
+                    let wake_suppressed = now_ms < suppress_wake_until_ms;
                     // 1Hz 电平诊断 (原始域): 阈值调参/假唤醒排查
                     // peak = 自上次打印以来的最大子块 rms
                     //
@@ -1433,7 +1511,7 @@ pub async fn run(
                         }
                         wake.source_mut().set_threshold(wake_threshold);
                         // 能量 VAD: 原始 mono; WakeNet 走 L/R 双麦缓冲
-                        if !keyword_wake && now_ms >= prompt_until_ms {
+                        if !keyword_wake && now_ms >= prompt_until_ms && !wake_suppressed {
                             triggered |= wake.feed(chunk, now_ms) == WakeEvent::Triggered;
                         }
                     }
@@ -1444,7 +1522,7 @@ pub async fn run(
                     // 旧逻辑会在提示音播放期 + 400ms 静音窗内整句丢弃, 表现为
                     // 「播放提示音后无法唤醒」。提示音本身不含唤醒词, 被本地
                     // 模型误触发的概率极低; 真误触发也只是多建一次会话。
-                    if keyword_wake {
+                    if keyword_wake && !wake_suppressed {
                         if wake_2ch {
                             for chunk in wake_buf[..stereo_n].chunks(FRAME_SAMPLES * 2) {
                                 triggered |= wake.feed(chunk, now_ms) == WakeEvent::Triggered;
@@ -1585,10 +1663,7 @@ pub async fn run(
                     }
                     if barge {
                         info!("播报中 WakeNet 关键词打断");
-                        DROP_DOWNLINK.store(true, core::sync::atomic::Ordering::Relaxed);
-                        while channels.downlink.try_receive().is_ok() {}
-                        playback.reset();
-                        aec_clock.clear();
+                        abort_playback(channels, playback, &mut aec_clock);
                         barge_in_active = true;
                         dispatch(&mut sm, &mut pending, DialogEvent::BargeIn);
                     }
@@ -1757,7 +1832,16 @@ pub async fn run(
                     crate::diag!("[heap] 提示音完: 内部={}", crate::mem::internal_free());
                     info!("提示音播放完成, 进入低功耗待机 (功放关闭)");
                 },
-                // 低电/错误/alert/成功音: 播完恢复音量; 若仍在待机则回到低功耗
+                Clip::Success => {
+                    prompt_vol_restore_at = now_ms + 200;
+                    if sm.state() == DialogState::Idle {
+                        low_power = true;
+                        // 休眠确认音播完再断功放, 确保确认音能正常听到
+                        audio.set_pa(false);
+                        info!("休眠确认音播放完成, 进入低功耗待机 (功放关闭)");
+                    }
+                },
+                // 低电/错误/alert: 播完恢复音量; 若仍在待机则回到低功耗
                 _ => {
                     prompt_vol_restore_at = now_ms + 200;
                     if sm.state() == DialogState::Idle {

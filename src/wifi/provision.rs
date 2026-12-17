@@ -225,8 +225,10 @@ async fn http_accept_loop(
         }
         info!("HTTP: 已接受连接");
 
-        let mut request = [0u8; 1024];
-        let n = match with_timeout(IO_TIMEOUT, socket.read(&mut request)).await {
+        // 1024B 请求缓冲放 PSRAM: 本任务栈只有 1184B (embassy 任务池),
+        // 栈上开 1KB 数组几乎填满栈, 有溢出风险。
+        let request = crate::mem::psram_bytes(1024);
+        let n = match with_timeout(IO_TIMEOUT, socket.read(request)).await {
             Ok(Ok(n)) => n,
             _ => {
                 socket.abort();
