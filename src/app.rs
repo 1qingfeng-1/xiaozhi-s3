@@ -28,9 +28,7 @@ use xiaozhi_core::audio::wake::{
     MAX_ZCR_PERMILLE, WakeEngine, WakeEvent, WakePolicy, WakePolicyConfig, adaptive_threshold,
     update_noise_floor,
 };
-use xiaozhi_core::dialog::{
-    Action, DialogEvent, DialogSm, DialogState, ListenMode, LoopPhase, stt_has_keyword,
-};
+use xiaozhi_core::dialog::{Action, DialogEvent, DialogSm, DialogState, ListenMode, LoopPhase};
 use xiaozhi_core::idle::IdlePromptPolicy;
 use xiaozhi_core::server_msg::{self, ServerMessage};
 
@@ -865,17 +863,19 @@ pub async fn run(
                     crate::diag!("UI 用户: {}", t.as_str());
                     if keyword_gate {
                         keyword_gate = false;
-                        if stt_has_keyword(t.as_str()) {
+                        // VAD 唤醒: 服务器 ASR 只要给出非空文本就说明确实有人
+                        // 在说话 (不再要求词面含「小智」; 真机 ASR 常把唤醒词
+                        // 识别成别的字)。空文本视为没听到, 按超时路径挂断。
+                        if !t.as_str().trim().is_empty() {
                             DROP_DOWNLINK.store(false, core::sync::atomic::Ordering::Relaxed);
-                            // 确认是关键词才给功放上电, 避免误唤醒的 pop 声
+                            // 确认有人在说话才给功放上电, 避免误唤醒的 pop 声
                             if !audio.pa_enabled() {
                                 audio.set_pa(true);
                             }
                             low_power = false;
-                            info!("关键词确认: {}", t.as_str());
+                            info!("VAD 确认 (ASR 文本): {}", t.as_str());
                         } else {
-                            // 非关键词: 静默结束, 不播放任何回复
-                            info!("非关键词, 静默结束: {}", t.as_str());
+                            info!("VAD 未确认 (ASR 空文本), 静默结束");
                             let _ = channels.command.try_send(SessionCommand::CloseSession);
                             dispatch(&mut sm, &mut pending, DialogEvent::SessionClosed);
                         }
@@ -1593,9 +1593,13 @@ pub async fn run(
             }
             let t = TURN_ID.load(core::sync::atomic::Ordering::Relaxed);
             crate::diag!("[T{}] wake t={}", t, now_ms);
-            // 能量 VAD 唤醒: 先不开功放, 用服务端 ASR 确认关键词后继续;
-            // 非关键词静默挂断 (提前开 PA 会有上电 pop/底噪)。
-            // WakeNet 唤醒: 关键词已在本地确认, 跳过服务端门控直接建连。
+            // WakeNet 唤醒: 关键词已在本地确认, 直接建连、直接开功放。
+            // 能量 VAD 唤醒: 无法区分「你好小智」与环境噪声, 只能等服务器
+            // ASR 给一句文本再判断。旧实现要求 ASR 结果里出现「小智」——
+            // 真机实测 ASR 常把唤醒词识别成「你要的字」, 于是每次唤醒都被
+            // 静默挂断 (用户体感「唤醒无回应」)。现在改为: 只要 ASR 给出
+            // **任何**非空文本就确认唤醒 (VAD 已经证明有人在说话), 不再做
+            // 词面匹配; 完全没等到文本才按超时挂断。
             keyword_gate = !keyword_wake;
             keyword_gate_deadline = if keyword_gate {
                 now_ms + KEYWORD_GATE_TIMEOUT_MS
