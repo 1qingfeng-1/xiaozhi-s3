@@ -1595,10 +1595,14 @@ pub async fn run(
                     };
                     let in_grace = now_ms < listen_grace_until_ms;
                     let voiced = voiced_ms > 0 && now_ms >= mic_mute_until_ms && !in_grace;
-                    // 一次性原始 I2S 转储 (排查字节序/槽位): 首个有声帧的前 512 帧
-                    if !raw_dumped && voiced {
+                    // 一次性原始 I2S 转储 (排查字节序/槽位): 首个有声帧的前 128 帧
+                    //
+                    // ⚠️ defmt 是同步写: 一次打 512 行会占住主循环数十毫秒,
+                    // 直接把播报管线拖到欠载 (真机实测单次会话 +100 次欠载)。
+                    // 因此限到 128 行, 且仅在 `debug-diag` 构建生效。
+                    if cfg!(feature = "debug-diag") && !raw_dumped && voiced {
                         raw_dumped = true;
-                        let frames = (n / 4).min(512);
+                        let frames = (n / 4).min(128);
                         for k in 0..frames {
                             let o = k * 4;
                             let l = i16::from_le_bytes([pop_buf[o], pop_buf[o + 1]]);
