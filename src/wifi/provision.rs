@@ -116,18 +116,24 @@ async fn net_task(mut runner: embassy_net::Runner<'static, esp_radio::wifi::Inte
 /// 极简 DHCP 服务器: 固定租约 192.168.4.2 (手机连热点自动获取 IP)
 #[embassy_executor::task]
 async fn dhcp_server(stack: Stack<'static>) {
-    let mut rx_meta = [embassy_net::udp::PacketMetadata::EMPTY; 4];
-    let mut tx_meta = [embassy_net::udp::PacketMetadata::EMPTY; 4];
-    let mut rx_buf = [0u8; 600];
-    let mut tx_buf = [0u8; 600];
-    let mut socket =
-        udp::UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
+    // 这些缓冲合计 ~1.8KB, 而本任务栈只有 2368B: 放 PSRAM 避免栈溢出。
+    let rx_meta = crate::mk_static!(
+        [embassy_net::udp::PacketMetadata; 4],
+        [embassy_net::udp::PacketMetadata::EMPTY; 4]
+    );
+    let tx_meta = crate::mk_static!(
+        [embassy_net::udp::PacketMetadata; 4],
+        [embassy_net::udp::PacketMetadata::EMPTY; 4]
+    );
+    let rx_buf = crate::mem::psram_bytes(600);
+    let tx_buf = crate::mem::psram_bytes(600);
+    let mut socket = udp::UdpSocket::new(stack, rx_meta, rx_buf, tx_meta, tx_buf);
     socket.bind(67).unwrap();
     info!("DHCP 服务器就绪 (:67)");
 
     loop {
-        let mut buf = [0u8; 600];
-        let (n, remote) = match socket.recv_from(&mut buf).await {
+        let buf = crate::mem::psram_bytes(600);
+        let (n, remote) = match socket.recv_from(buf).await {
             Ok(x) => x,
             Err(_) => {
                 error!("DHCP recv 错误");

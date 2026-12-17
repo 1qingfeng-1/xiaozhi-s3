@@ -414,9 +414,11 @@ async fn handshake(
 
     // 读响应头 (直到空行)
     let mut resp = heapless::Vec::<u8, 1024>::new();
+    // 256B 分块缓冲放到循环外 + PSRAM: 它在本任务栈上, 每轮重建没有意义,
+    // 且该任务栈已被 future 状态机占掉大半 (见 SessionTaskStorage 注释)。
+    let buf = crate::mem::psram_bytes(256);
     loop {
-        let mut buf = [0u8; 256];
-        let n = embassy_time::with_timeout(IO_TIMEOUT, socket.read(&mut buf))
+        let n = embassy_time::with_timeout(IO_TIMEOUT, socket.read(buf))
             .await
             .map_err(|_| "握手响应超时")?
             .map_err(|_| "握手响应读取失败")?;
