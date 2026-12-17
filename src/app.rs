@@ -8,6 +8,7 @@
 //! 状态转移委托 [`xiaozhi_core::dialog::DialogSm`] (host 单测覆盖)。
 
 use core::fmt::Write as _;
+use core::future::Future;
 
 use embassy_net::Stack;
 use embassy_sync::channel::Channel;
@@ -238,8 +239,37 @@ pub struct SessionArgs {
     pub channels: &'static Channels,
 }
 
-/// 会话任务: 连接/握手/收发 (所有长阻塞 await 集中在此, 不影响音频主循环)
-#[embassy_executor::task]
+/// 会话任务的 PSRAM 常驻存储
+///
+/// `TaskStorage<F>` 里内联了 future 的状态机 (~18KB)。放在 `.bss` 会从主任务
+/// 栈的剩余 DRAM 里扣走同样大小; 放 PSRAM 后栈预算恢复, 代价是任务状态机
+/// 的读写走外部 RAM (会话任务只在 await 之间做少量收发包, 可接受)。
+// 任务体不跨线程 (单核调度器, future 内部的 embassy-net 句柄非 Send),
+// 因此存储类型不带 Send 约束。
+pub type SessionTaskStorage =
+    embassy_executor::raw::TaskStorage<core::pin::Pin<alloc::boxed::Box<dyn Future<Output = ()>>>>;
+
+/// 在给定的常驻存储上启动会话任务
+///
+/// 返回 `SpawnToken`, 调用方必须交给 `Spawner::spawn` 执行 (丢弃会 panic)。
+pub fn spawn_session_task(
+    storage: &'static SessionTaskStorage,
+    args: SessionArgs,
+) -> Result<embassy_executor::SpawnToken<impl Sized>, embassy_executor::SpawnError> {
+    let fut: core::pin::Pin<alloc::boxed::Box<dyn Future<Output = ()>>> =
+        alloc::boxed::Box::pin(session_task(args));
+    storage.spawn(move || fut)
+}
+
+/// 会话任务体: 连接/握手/收发 (所有长阻塞 await 集中在此, 不影响音频主循环)
+///
+/// **不是** `#[embassy_executor::task]`: 该 future 的状态机约 18KB, 用宏会把
+/// 它放进 `.bss`, 直接吃掉主任务栈 (启用 WakeNet/AFE 后实测栈只剩 83.8KB,
+/// 低于 96KiB 下限)。调用方改用 PSRAM 上的 `TaskStorage` 手动 spawn,
+/// 见 [`SessionTaskStorage`] 与 `bin/main.rs`。
+// 宏版本在生成代码里自带 `allow(unused_variables, unreachable_code)`; 去掉宏后
+// 这段深层嵌套的收发循环会触发 `excessive_nesting`, 与 `run()` 同样显式接受。
+#[allow(clippy::excessive_nesting, unused_variables)]
 pub async fn session_task(args: SessionArgs) {
     let SessionArgs {
         stack,

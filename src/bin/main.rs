@@ -361,12 +361,18 @@ async fn main(spawner: Spawner) -> ! {
         spawner.spawn(token);
     } else {
         // 会话任务 (WS 连接/收发; 长阻塞 await 集中于此)
-        let token = app::session_task(app::SessionArgs {
-            stack,
-            endpoint: ws_endpoint,
-            mac: mac.clone(),
-            channels,
-        })
+        // 任务的 future 状态机 ~18KB: 放 PSRAM 而非 .bss, 否则启用 WakeNet/AFE
+        // 后主任务栈会被压到 96KiB 下限以下 (opus SILK 编码需要 ~87KB)。
+        let session_storage = psram_static(app::SessionTaskStorage::new());
+        let token = app::spawn_session_task(
+            session_storage,
+            app::SessionArgs {
+                stack,
+                endpoint: ws_endpoint,
+                mac: mac.clone(),
+                channels,
+            },
+        )
         .unwrap();
         spawner.spawn(token);
     }
